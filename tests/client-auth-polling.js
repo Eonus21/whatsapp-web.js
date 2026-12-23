@@ -49,7 +49,25 @@ class OfflineAuth extends NoAuth {
         socket = 'ready',
         state = 'UNPAIRED',
         socketModel = 'present',
+        paintedQR = null,
     }) => {
+        // Mimics WA Web's QR holder: <div data-ref="..."><canvas></canvas></div>
+        window.fixturePaintQR = (code) => {
+            let holder = document.querySelector('[data-ref]');
+            if (!holder) {
+                holder = document.createElement('div');
+                holder.appendChild(document.createElement('canvas'));
+                holder.setAttribute('data-ref', code);
+                document.body.appendChild(holder);
+                return;
+            }
+            holder.setAttribute('data-ref', code);
+        };
+        if (paintedQR) {
+            document.addEventListener('DOMContentLoaded', () =>
+                window.fixturePaintQR(paintedQR),
+            );
+        }
         const trace = (window.fixtureTrace = {
             debugReads: 0,
             socketReads: 0,
@@ -357,6 +375,78 @@ describe('Client authentication polling (offline)', function () {
 
             expect(authenticated.called).to.equal(false);
             expect(ready.called).to.equal(false);
+        });
+
+        const PAINTED =
+            'https://wa.me/settings/linked_devices#2@painted-ref,BAUG,AQID,synthetic-only,offline-fixture';
+        const RECONSTRUCTED =
+            'synthetic-ref,BAUG,AQID,synthetic-only,offline-fixture';
+        const paint = (code) =>
+            client.pupPage.evaluate((c) => window.fixturePaintQR(c), code);
+        const waitForQrCount = async (count) => {
+            for (let i = 0; i < 60 && qr.callCount < count; i++) {
+                await new Promise((resolve) => setTimeout(resolve, 50));
+            }
+            expect(qr.callCount).to.equal(count);
+        };
+
+        it('should emit the painted (URL-prefixed) QR instead of the reconstructed one', async function () {
+            auth.fixture = { socketModel: 'missing', paintedQR: PAINTED };
+            const qrReceived = new Promise((resolve) =>
+                client.once('qr', resolve),
+            );
+
+            await client.initialize();
+            await qrReceived;
+
+            expect(qr.calledOnce).to.equal(true);
+            expect(qr.firstCall.args[0]).to.equal(PAINTED);
+        });
+
+        it('should fall back to the reconstructed QR until one is painted, then follow the painted one', async function () {
+            auth.fixture = { socketModel: 'missing' };
+            const qrReceived = new Promise((resolve) =>
+                client.once('qr', resolve),
+            );
+            await client.initialize();
+            await qrReceived;
+            expect(qr.firstCall.args[0]).to.equal(RECONSTRUCTED);
+
+            await paint(PAINTED);
+            await waitForQrCount(2);
+            expect(qr.secondCall.args[0]).to.equal(PAINTED);
+
+            // A ref change before the repaint must not resurrect the
+            // reconstructed format, nor re-emit the unchanged painted QR.
+            await client.pupPage.evaluate(() => {
+                window
+                    .require('WAWebConnModel')
+                    .Conn.trigger('change:ref', null, 'next-ref');
+            });
+            await paint(PAINTED.replace('painted-ref', 'next-ref'));
+            await waitForQrCount(3);
+            expect(qr.thirdCall.args[0]).to.equal(
+                PAINTED.replace('painted-ref', 'next-ref'),
+            );
+        });
+
+        it('should stop watching the painted QR once the socket stream opens', async function () {
+            auth.fixture = { socketModel: 'missing', paintedQR: PAINTED };
+            const qrReceived = new Promise((resolve) =>
+                client.once('qr', resolve),
+            );
+            await client.initialize();
+            await qrReceived;
+
+            await client.pupPage.evaluate(() => {
+                window
+                    .require('WAWebBackendEventBus')
+                    .BackendEventBus.trigger('open_socket_stream');
+            });
+            await paint(PAINTED.replace('painted-ref', 'after-auth'));
+            await new Promise((resolve) => setTimeout(resolve, 300));
+
+            expect(qr.calledOnce).to.equal(true);
         });
 
         it('should still reject when the login page state stays OPENING', async function () {
