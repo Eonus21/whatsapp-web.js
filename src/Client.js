@@ -709,17 +709,66 @@ class Client extends EventEmitter {
                             ',' +
                             platform;
 
-                        const onRefChange = (_, ref) => {
-                            if (ref == null) return;
-                            window.onQRChangedEvent(getQR(ref));
+                        // WA Web 2.3000.1056x+ paints a URL-prefixed QR
+                        // (https://wa.me/settings/linked_devices#<ref>,...) on
+                        // the [data-ref] holder. The painted value is what a
+                        // real browser shows, so prefer it; the reconstructed
+                        // string stays only as a fallback until the first
+                        // painted QR is seen (upstream #202009).
+                        let lastQR = null;
+                        let paintedQRSeen = false;
+
+                        const emitQR = (code) => {
+                            if (!code || code === lastQR) return;
+                            lastQR = code;
+                            window.onQRChangedEvent(code);
                         };
 
-                        window.onQRChangedEvent(
-                            getQR(window.require('WAWebConnModel').Conn.ref),
-                        ); // initial qr
+                        const emitPaintedQR = () => {
+                            const holder = document.querySelector('[data-ref]');
+                            const code = holder?.getAttribute('data-ref');
+                            if (!code || !holder.querySelector('canvas')) {
+                                return false;
+                            }
+                            paintedQRSeen = true;
+                            emitQR(code);
+                            return true;
+                        };
+
+                        const onRefChange = (_, ref) => {
+                            if (ref == null) return;
+                            if (!emitPaintedQR() && !paintedQRSeen) {
+                                emitQR(getQR(ref));
+                            }
+                        };
+
+                        if (!emitPaintedQR()) {
+                            const ref =
+                                window.require('WAWebConnModel').Conn.ref;
+                            if (ref) emitQR(getQR(ref));
+                        } // initial qr
                         window
                             .require('WAWebConnModel')
                             .Conn.on('change:ref', onRefChange); // future QR changes
+
+                        // Re-inject on the same document must not stack observers.
+                        window._wwjsQrObserver?.disconnect();
+                        const qrObserver = new MutationObserver(() => {
+                            emitPaintedQR();
+                        });
+                        qrObserver.observe(document.body, {
+                            subtree: true,
+                            childList: true,
+                            attributes: true,
+                            attributeFilter: ['data-ref'],
+                        });
+                        window._wwjsQrObserver = qrObserver;
+                        const stopQrWatch = () => {
+                            qrObserver.disconnect();
+                            window
+                                .require('WAWebConnModel')
+                                .Conn.off('change:ref', onRefChange);
+                        };
 
                         // The synced handler subscribes too late for a scan:
                         // surface LOADING as soon as the stream starts syncing.
@@ -746,11 +795,18 @@ class Client extends EventEmitter {
                         const socket =
                             window.require('WAWebSocketModel')?.Socket;
                         if (socket) {
-                            socket.on('change:hasSynced', () => {
-                                window
-                                    .require('WAWebConnModel')
-                                    .Conn.off('change:ref', onRefChange);
-                            });
+                            socket.on('change:hasSynced', stopQrWatch);
+                        } else {
+                            // Standalone /login/ bundle: no Socket model. The
+                            // page navigates to / after a scan (dropping the
+                            // observer with the document); the bus event
+                            // covers builds that pair without navigating.
+                            window
+                                .require('WAWebBackendEventBus')
+                                ?.BackendEventBus?.on?.(
+                                    'open_socket_stream',
+                                    stopQrWatch,
+                                );
                         }
                     });
                 }
@@ -3765,7 +3821,7 @@ class Client extends EventEmitter {
         });
 
         return blockedContacts.map((contact) =>
-            ContactFactory.create(this.client, contact),
+            ContactFactory.create(this, contact),
         );
     }
 
